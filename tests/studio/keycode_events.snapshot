@@ -1,2 +1,3 @@
 cormoran__runtime_macro, Security: Unsecured
 cormoran_custom_settings, Security: Unsecured
+PASS: runtime_macro_list_snapshot

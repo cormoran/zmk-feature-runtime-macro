@@ -274,46 +274,94 @@ static int encode_one_step(const cormoran_runtime_macro_MacroStep *step, uint8_t
     return append_step_binding(encoded, encoded_capacity, offset, binding);
 }
 
-struct list_macros_ctx {
-    cormoran_runtime_macro_ListMacrosResponse *result;
-};
+/* Studio dispatch serializes requests. Keep the selected response snapshot
+ * alive after the handler returns, including nanopb sizing and retry passes.
+ * ListMacros and GetMacro are mutually exclusive arms of the same oneof. */
+static union {
+    struct {
+        cormoran_runtime_macro_MacroSummary items[CONFIG_ZMK_RUNTIME_MACRO_COUNT];
+        size_t count;
+    } list;
+    struct {
+        uint8_t encoded[CONFIG_ZMK_RUNTIME_MACRO_MAX_BYTES];
+        size_t size;
+    } detail;
+} snapshot;
 
 static int list_macros_cb(uint32_t slot, const char *name, size_t encoded_size,
                           bool has_unsaved_changes, void *user_data) {
-    struct list_macros_ctx *ctx = user_data;
-
-    if (ctx->result->macros_count >= ARRAY_SIZE(ctx->result->macros)) {
+    ARG_UNUSED(user_data);
+    if (snapshot.list.count >= ARRAY_SIZE(snapshot.list.items)) {
         return -ENOSPC;
     }
-
-    cormoran_runtime_macro_MacroSummary *summary =
-        &ctx->result->macros[ctx->result->macros_count++];
+    cormoran_runtime_macro_MacroSummary *summary = &snapshot.list.items[snapshot.list.count++];
     summary->slot = slot;
     snprintf(summary->name, sizeof(summary->name), "%s", name);
     summary->encoded_size = encoded_size;
     summary->has_unsaved_changes = has_unsaved_changes;
-
     return 0;
+}
+
+static bool encode_summaries(pb_ostream_t *stream, const pb_field_t *field, void *const *arg) {
+    ARG_UNUSED(arg);
+    for (size_t i = 0; i < snapshot.list.count; i++) {
+        if (!pb_encode_tag_for_field(stream, field) ||
+            !pb_encode_submessage(stream, cormoran_runtime_macro_MacroSummary_fields,
+                                  &snapshot.list.items[i])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static int handle_list_macros(cormoran_runtime_macro_Response *resp) {
-    cormoran_runtime_macro_ListMacrosResponse result =
-        cormoran_runtime_macro_ListMacrosResponse_init_zero;
-
-    result.max_macro_bytes = CONFIG_ZMK_RUNTIME_MACRO_MAX_BYTES;
-    result.max_name_length = CONFIG_ZMK_RUNTIME_MACRO_NAME_MAX_LEN;
-
-    struct list_macros_ctx ctx = {.result = &result};
-    int ret = zmk_runtime_macro_for_each(list_macros_cb, &ctx);
+    snapshot.list.count = 0;
+    int ret = zmk_runtime_macro_for_each(list_macros_cb, NULL);
     if (ret < 0) {
         return ret;
     }
-
     resp->which_response_type = cormoran_runtime_macro_Response_list_macros_tag;
-    resp->response_type.list_macros = result;
-
+    resp->response_type.list_macros = (cormoran_runtime_macro_ListMacrosResponse){
+        .macros.funcs.encode = encode_summaries,
+        .max_macro_bytes = CONFIG_ZMK_RUNTIME_MACRO_MAX_BYTES,
+        .max_name_length = CONFIG_ZMK_RUNTIME_MACRO_NAME_MAX_LEN,
+    };
     return 0;
 }
+
+#if IS_ENABLED(CONFIG_ZMK_RUNTIME_MACRO_TEST)
+/* A client compiled with the old repeated field must see exactly the same
+ * response on the sizing and encoding passes, even after a live edit. */
+int runtime_macro_test_list_snapshot(void) {
+    const uint8_t body[] = {ZMK_RUNTIME_MACRO_FORMAT_VERSION};
+    if (zmk_runtime_macro_create("A", body, sizeof(body), ZMK_CUSTOM_SETTING_WRITE_MODE_MEMORY,
+                                 NULL) ||
+        zmk_runtime_macro_create("B", body, sizeof(body), ZMK_CUSTOM_SETTING_WRITE_MODE_PERSIST,
+                                 NULL)) {
+        return -EINVAL;
+    }
+    cormoran_runtime_macro_Response response = cormoran_runtime_macro_Response_init_zero;
+    if (handle_list_macros(&response) || zmk_runtime_macro_delete("A") ||
+        zmk_runtime_macro_delete("B")) {
+        return -EINVAL;
+    }
+    /* The fixture uses the default 256-byte body and 24-byte name ceilings. */
+    static const uint8_t expected[] = {
+        0x1a, 23, 0x0a, 7, 0x12, 1,    'A', 0x18, 1,    0x20, 1,    0x0a, 7,
+        0x08, 1,  0x12, 1, 'B',  0x18, 1,   0x10, 0x80, 2,    0x18, 24,
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        uint8_t wire[sizeof(expected)];
+        pb_ostream_t stream = pb_ostream_from_buffer(wire, sizeof(wire));
+        if (!pb_encode(&stream, cormoran_runtime_macro_Response_fields, &response) ||
+            stream.bytes_written != sizeof(expected) || memcmp(wire, expected, sizeof(wire))) {
+            return -EINVAL;
+        }
+    }
+    LOG_INF("PASS: runtime_macro_list_snapshot");
+    return 0;
+}
+#endif
 
 static int read_tap_ms(uint32_t *tap_ms) {
     struct zmk_custom_setting_value value;
@@ -402,25 +450,11 @@ static enum zmk_custom_setting_write_mode write_mode(bool persist) {
     return persist ? ZMK_CUSTOM_SETTING_WRITE_MODE_PERSIST : ZMK_CUSTOM_SETTING_WRITE_MODE_MEMORY;
 }
 
-/* Staging for a streamed GetMacro reply. handle_get_macro() reads the macro
- * into this once; encode_macro_steps_cb() then streams each MacroStep submessage
- * out of it at pb_encode time. Because MacroDetail.steps is a pb_callback_t
- * (see the .options file), the response never materializes a steps[64] array
- * (~4.6 KB) - that array on the RPC thread stack is what overflowed the default
- * CONFIG_ZMK_STUDIO_RPC_THREAD_STACK_SIZE=4096 (watchdog K_ERR_STACK_CHK_FAIL on
- * hardware). 256 B (one macro), and safe as a single shared instance because the
- * Studio RPC dispatch is single-threaded: one request is in flight at a time,
- * the same invariant the static response buffer already relies on. */
-static struct {
-    uint8_t encoded[CONFIG_ZMK_RUNTIME_MACRO_MAX_BYTES];
-    size_t size;
-} get_macro_stream;
-
 static bool encode_macro_steps_cb(pb_ostream_t *stream, const pb_field_t *field, void *const *arg) {
     ARG_UNUSED(arg);
 
-    const uint8_t *encoded = get_macro_stream.encoded;
-    size_t size = get_macro_stream.size;
+    const uint8_t *encoded = snapshot.detail.encoded;
+    size_t size = snapshot.detail.size;
 
     if (size == 0) {
         return true;
@@ -454,8 +488,8 @@ static int handle_get_macro(const cormoran_runtime_macro_GetMacroRequest *req,
         return ret;
     }
 
-    ret = zmk_runtime_macro_read(name, get_macro_stream.encoded, sizeof(get_macro_stream.encoded),
-                                 &get_macro_stream.size);
+    ret = zmk_runtime_macro_read(name, snapshot.detail.encoded, sizeof(snapshot.detail.encoded),
+                                 &snapshot.detail.size);
     if (ret < 0) {
         return ret;
     }
@@ -466,7 +500,7 @@ static int handle_get_macro(const cormoran_runtime_macro_GetMacroRequest *req,
     result->has_macro = true;
     result->macro.slot = req->slot;
     snprintf(result->macro.name, sizeof(result->macro.name), "%s", name);
-    result->macro.encoded_size = get_macro_stream.size;
+    result->macro.encoded_size = snapshot.detail.size;
     result->macro.steps.funcs.encode = encode_macro_steps_cb;
 
     resp->which_response_type = cormoran_runtime_macro_Response_get_macro_tag;

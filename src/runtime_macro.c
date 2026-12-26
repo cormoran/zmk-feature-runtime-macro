@@ -28,15 +28,6 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #define RUNTIME_MACRO_WAIT_BEHAVIOR_NAME "runtime_macro_wait"
 
-struct runtime_macro_queue_item {
-    bool is_delay;
-    bool is_tap;
-    bool use_tap_ms;
-    bool pressed;
-    uint32_t delay_ms;
-    struct zmk_behavior_binding binding;
-};
-
 struct runtime_macro_player {
     struct k_mutex lock;
     struct k_work play_work;
@@ -45,12 +36,11 @@ struct runtime_macro_player {
     uint32_t slot;
     struct zmk_behavior_binding_event event;
     uint8_t encoded[CONFIG_ZMK_RUNTIME_MACRO_MAX_BYTES];
-    struct runtime_macro_queue_item items[CONFIG_ZMK_RUNTIME_MACRO_QUEUE_SIZE];
 };
 
 static void runtime_macro_play_work_handler(struct k_work *work);
 static void runtime_macro_clear_active_work_handler(struct k_work *work);
-static int queue_runtime_macro(const struct runtime_macro_queue_item *items, size_t count,
+static int queue_runtime_macro(const uint8_t *encoded, size_t size,
                                const struct zmk_behavior_binding_event *event,
                                uint32_t *queued_duration_ms);
 
@@ -217,155 +207,92 @@ static int read_binding(const uint8_t *encoded, size_t size, size_t *offset,
     return zmk_behavior_validate_binding(binding);
 }
 
-static int append_item(struct runtime_macro_queue_item *items, size_t *count,
-                       struct runtime_macro_queue_item item) {
-    if (*count >= CONFIG_ZMK_RUNTIME_MACRO_QUEUE_SIZE) {
-        return -ENOSPC;
-    }
+/* Validate and play from the same immutable snapshot. A packed key sequence
+ * yields one TAP at a time and shares its resolved key-press behavior. */
+struct macro_reader {
+    const uint8_t *bytes;
+    size_t size;
+    size_t offset;
+    uint32_t taps_left;
+    const char *kp_name;
+};
 
-    if (items) {
-        items[*count] = item;
-    }
-    (*count)++;
-    return 0;
-}
+struct macro_action {
+    enum zmk_runtime_macro_opcode op;
+    union {
+        uint32_t delay_ms;
+        struct zmk_behavior_binding binding;
+    };
+};
 
-static int append_tap_item(struct runtime_macro_queue_item *items, size_t *count,
-                           struct zmk_behavior_binding binding) {
-    return append_item(items, count,
-                       (struct runtime_macro_queue_item){
-                           .is_tap = true,
-                           .binding = binding,
-                       });
-}
-
-static int read_key_tap_sequence(const uint8_t *encoded, size_t size, size_t *offset,
-                                 struct runtime_macro_queue_item *items, size_t *count) {
-    uint32_t sequence_size;
-    int ret = read_uvar(encoded, size, offset, &sequence_size);
-    if (ret < 0) {
-        return ret;
-    }
-    if (sequence_size > size - *offset) {
+static int start_tap_sequence(struct macro_reader *reader) {
+    int ret = read_uvar(reader->bytes, reader->size, &reader->offset, &reader->taps_left);
+    if (ret < 0 || reader->taps_left > reader->size - reader->offset) {
         return -EINVAL;
     }
-
     zmk_behavior_local_id_t kp_id = zmk_behavior_get_local_id(DEVICE_DT_NAME(DT_NODELABEL(kp)));
     if (kp_id == UINT16_MAX) {
         return -ENODEV;
     }
-
-    const char *kp_name =
-        zmk_behavior_find_behavior_name_from_local_id((zmk_behavior_local_id_t)kp_id);
-    if (!kp_name) {
-        return -ENODEV;
-    }
-
-    for (uint32_t i = 0; i < sequence_size; i++) {
-        uint32_t keycode;
-        ret = zmk_runtime_macro_unpack_key_tap(encoded[*offset + i], &keycode);
-        if (ret < 0) {
-            return ret;
-        }
-
-        struct zmk_behavior_binding binding = {
-            .behavior_dev = kp_name,
-            .param1 = keycode,
-            .param2 = 0,
-        };
-
-        ret = zmk_behavior_validate_binding(&binding);
-        if (ret < 0) {
-            return ret;
-        }
-
-        ret = append_tap_item(items, count, binding);
-        if (ret < 0) {
-            return ret;
-        }
-    }
-
-    *offset += sequence_size;
-    return 0;
+    reader->kp_name = zmk_behavior_find_behavior_name_from_local_id(kp_id);
+    return reader->kp_name ? 0 : -ENODEV;
 }
 
-static int decode_macro(const uint8_t *encoded, size_t size, struct runtime_macro_queue_item *items,
-                        size_t *count) {
-    *count = 0;
-
-    if (size == 0) {
-        return 0;
-    }
-
-    if (encoded[0] != ZMK_RUNTIME_MACRO_FORMAT_VERSION) {
-        return -EINVAL;
-    }
-
-    size_t offset = 1;
-
-    while (offset < size) {
-        uint8_t opcode = encoded[offset++];
-
-        if (opcode == ZMK_RUNTIME_MACRO_OP_DELAY) {
-            uint32_t delay_ms;
-            int ret = read_uvar(encoded, size, &offset, &delay_ms);
+/* Returns 1 for an action, 0 at the end or a negative decode error. */
+static int next_action(struct macro_reader *reader, struct macro_action *action) {
+    while (reader->offset < reader->size) {
+        int ret;
+        if (reader->taps_left) {
+            reader->taps_left--;
+            action->op = ZMK_RUNTIME_MACRO_OP_TAP;
+            action->binding = (struct zmk_behavior_binding){.behavior_dev = reader->kp_name};
+            ret = zmk_runtime_macro_unpack_key_tap(reader->bytes[reader->offset++],
+                                                   &action->binding.param1);
             if (ret < 0) {
                 return ret;
             }
+            ret = zmk_behavior_validate_binding(&action->binding);
+            return ret < 0 ? ret : 1;
+        }
 
-            ret = append_item(items, count,
-                              (struct runtime_macro_queue_item){
-                                  .is_delay = true,
-                                  .delay_ms = delay_ms,
-                              });
+        action->op = reader->bytes[reader->offset++];
+        switch (action->op) {
+        case ZMK_RUNTIME_MACRO_OP_KEY_TAP_SEQUENCE:
+            ret = start_tap_sequence(reader);
             if (ret < 0) {
                 return ret;
             }
             continue;
-        }
-
-        if (opcode == ZMK_RUNTIME_MACRO_OP_KEY_TAP_SEQUENCE) {
-            int ret = read_key_tap_sequence(encoded, size, &offset, items, count);
-            if (ret < 0) {
-                return ret;
-            }
-            continue;
-        }
-
-        struct zmk_behavior_binding binding;
-        int ret = read_binding(encoded, size, &offset, &binding);
-        if (ret < 0) {
-            return ret;
-        }
-
-        switch (opcode) {
+        case ZMK_RUNTIME_MACRO_OP_DELAY:
+            ret = read_uvar(reader->bytes, reader->size, &reader->offset, &action->delay_ms);
+            break;
         case ZMK_RUNTIME_MACRO_OP_DOWN:
-            ret = append_item(items, count,
-                              (struct runtime_macro_queue_item){
-                                  .binding = binding,
-                                  .pressed = true,
-                              });
-            break;
         case ZMK_RUNTIME_MACRO_OP_UP:
-            ret = append_item(items, count,
-                              (struct runtime_macro_queue_item){
-                                  .binding = binding,
-                                  .pressed = false,
-                              });
-            break;
         case ZMK_RUNTIME_MACRO_OP_TAP:
-            ret = append_tap_item(items, count, binding);
+            ret = read_binding(reader->bytes, reader->size, &reader->offset, &action->binding);
             break;
         default:
             return -EINVAL;
         }
+        return ret < 0 ? ret : 1;
+    }
+    return 0;
+}
 
-        if (ret < 0) {
-            return ret;
+int zmk_runtime_macro_validate_encoded(const uint8_t *encoded, size_t size) {
+    if (size && (!encoded || encoded[0] != ZMK_RUNTIME_MACRO_FORMAT_VERSION)) {
+        return -EINVAL;
+    }
+    struct macro_reader reader = {.bytes = encoded, .size = size, .offset = 1};
+    struct macro_action action;
+    size_t count = 0;
+    int ret;
+    while ((ret = next_action(&reader, &action)) > 0) {
+        if (++count > CONFIG_ZMK_RUNTIME_MACRO_QUEUE_SIZE) {
+            return -ENOSPC;
         }
     }
-
-    return 0;
+    return ret;
 }
 
 static uint32_t get_runtime_macro_tap_ms(void) {
@@ -482,8 +409,8 @@ static void runtime_macro_play_work_handler(struct k_work *work) {
         return;
     }
 
-    size_t count = 0;
-    ret = decode_macro(player.encoded, body_size, player.items, &count);
+    /* Reject a malformed tail before the first key is pressed. */
+    ret = zmk_runtime_macro_validate_encoded(player.encoded, body_size);
     if (ret < 0) {
         LOG_WRN("Runtime macro slot %u decode failed: %d", slot, ret);
         runtime_macro_finish_playback(0);
@@ -491,7 +418,7 @@ static void runtime_macro_play_work_handler(struct k_work *work) {
     }
 
     uint32_t queued_duration_ms = 0;
-    ret = queue_runtime_macro(player.items, count, &event, &queued_duration_ms);
+    ret = queue_runtime_macro(player.encoded, body_size, &event, &queued_duration_ms);
     if (ret < 0) {
         LOG_WRN("Runtime macro slot %u queue failed: %d", slot, ret);
         runtime_macro_finish_playback(0);
@@ -520,85 +447,61 @@ static void add_saturating_delay(uint32_t *total_ms, uint32_t delay_ms) {
     }
 }
 
-static int queue_runtime_macro(const struct runtime_macro_queue_item *items, size_t count,
+static int queue_runtime_macro(const uint8_t *encoded, size_t size,
                                const struct zmk_behavior_binding_event *event,
                                uint32_t *queued_duration_ms) {
-    uint32_t pending_delay_ms = 0;
+    struct macro_reader reader = {.bytes = encoded, .size = size, .offset = 1};
+    struct macro_action action;
     *queued_duration_ms = 0;
 
-    struct zmk_behavior_binding none_binding = {
-        .behavior_dev = RUNTIME_MACRO_WAIT_BEHAVIOR_NAME,
-    };
-
-    for (size_t i = 0; i < count; i++) {
-        const struct runtime_macro_queue_item *item = &items[i];
-
-        if (item->is_delay) {
-            uint32_t delay_ms = item->use_tap_ms ? get_runtime_macro_tap_ms() : item->delay_ms;
-            add_saturating_delay(&pending_delay_ms, delay_ms);
-            continue;
-        }
-
-        if (pending_delay_ms > 0) {
-            int ret = queue_behavior(event, &none_binding, true, pending_delay_ms);
-            if (ret < 0) {
-                return ret;
-            }
-            add_saturating_delay(queued_duration_ms, pending_delay_ms);
-            pending_delay_ms = 0;
-        }
-
-        if (item->is_tap) {
-            uint32_t tap_ms = get_runtime_macro_tap_ms();
-            int ret = queue_behavior(event, &item->binding, true, tap_ms);
-            if (ret < 0) {
-                return ret;
-            }
-            add_saturating_delay(queued_duration_ms, tap_ms);
-
-            uint32_t wait_ms = 0;
-            if (i + 1 < count && items[i + 1].is_delay) {
-                wait_ms =
-                    items[i + 1].use_tap_ms ? get_runtime_macro_tap_ms() : items[i + 1].delay_ms;
-                i++;
-            }
-
-            ret = queue_behavior(event, &item->binding, false, wait_ms);
-            if (ret < 0) {
-                return ret;
-            }
-            add_saturating_delay(queued_duration_ms, wait_ms);
-            continue;
-        }
-
+    int status = next_action(&reader, &action);
+    while (status > 0) {
+        struct zmk_behavior_binding binding;
+        bool pressed;
         uint32_t wait_ms = 0;
-        if (i + 1 < count && items[i + 1].is_delay) {
-            wait_ms = items[i + 1].use_tap_ms ? get_runtime_macro_tap_ms() : items[i + 1].delay_ms;
-            i++;
-        }
+        if (action.op == ZMK_RUNTIME_MACRO_OP_DELAY) {
+            /* A leading delay or additional consecutive delays need their
+             * own wait behavior. Merge those waits with saturation. */
+            binding =
+                (struct zmk_behavior_binding){.behavior_dev = RUNTIME_MACRO_WAIT_BEHAVIOR_NAME};
+            pressed = true;
+            do {
+                add_saturating_delay(&wait_ms, action.delay_ms);
+                status = next_action(&reader, &action);
+            } while (status > 0 && action.op == ZMK_RUNTIME_MACRO_OP_DELAY);
+            if (!wait_ms) {
+                continue;
+            }
+        } else {
+            binding = action.binding;
+            pressed = action.op == ZMK_RUNTIME_MACRO_OP_DOWN;
+            if (action.op == ZMK_RUNTIME_MACRO_OP_TAP) {
+                uint32_t tap_ms = get_runtime_macro_tap_ms();
+                int ret = queue_behavior(event, &binding, true, tap_ms);
+                if (ret < 0) {
+                    return ret;
+                }
+                add_saturating_delay(queued_duration_ms, tap_ms);
+            }
 
-        int ret = queue_behavior(event, &item->binding, item->pressed, wait_ms);
+            /* The immediate delay belongs to the preceding key action
+             * (for a tap, its release). One action of lookahead suffices. */
+            status = next_action(&reader, &action);
+            if (status > 0 && action.op == ZMK_RUNTIME_MACRO_OP_DELAY) {
+                wait_ms = action.delay_ms;
+                status = next_action(&reader, &action);
+            }
+        }
+        if (status < 0) {
+            return status;
+        }
+        int ret = queue_behavior(event, &binding, pressed, wait_ms);
         if (ret < 0) {
             return ret;
         }
         add_saturating_delay(queued_duration_ms, wait_ms);
     }
-
-    if (pending_delay_ms > 0) {
-        int ret = queue_behavior(event, &none_binding, true, pending_delay_ms);
-        if (ret < 0) {
-            return ret;
-        }
-        add_saturating_delay(queued_duration_ms, pending_delay_ms);
-    }
-
-    return 0;
-}
-
-int zmk_runtime_macro_validate_encoded(const uint8_t *encoded, size_t size) {
-    size_t count;
-
-    return decode_macro(encoded, size, NULL, &count);
+    return status;
 }
 
 int zmk_runtime_macro_play(uint32_t slot, const struct zmk_behavior_binding_event *event) {

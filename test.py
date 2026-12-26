@@ -1,3 +1,4 @@
+import os
 import platform
 import shutil
 import subprocess
@@ -38,7 +39,7 @@ class WestCommandsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.WEST_TOPDIR = Path(run_west(["topdir"]).stdout.strip())
-        cls.BUILD_DIR = cls.WEST_TOPDIR / "build"
+        cls.BUILD_DIR = THIS_DIR / "build"
 
     @unittest.skipUnless(
         platform.system() == "Linux", "zmk-test is only supported on Linux"
@@ -86,7 +87,7 @@ class WestCommandsTests(unittest.TestCase):
                         "CONFIG_ZMK_RUNTIME_MACRO_MAX_BYTES=256",
                         "CONFIG_ZMK_RUNTIME_MACRO_POOL_BYTES=1024",
                     ],
-                    device=[],
+                    device=["DT_COMPAT_HAS_OKAY_cormoran_zmk_behavior_runtime_macro"],
                 ),
                 "runtime_macro_board_without_rpc": ConfigAndDeviceTree(
                     config=[
@@ -144,7 +145,19 @@ class WestCommandsTests(unittest.TestCase):
         for artifact in artifacts_and_expected_build_params.keys():
             shutil.rmtree(self.BUILD_DIR / artifact, ignore_errors=True)
 
-        result = run_west(["zmk-build", "tests/zmk-config", "-q", "-P", "1"])
+        result = run_west(
+            [
+                "zmk-build",
+                "tests/zmk-config",
+                "-m",
+                ".",
+                "-d",
+                str(self.BUILD_DIR),
+                "-q",
+                "-P",
+                "1",
+            ]
+        )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
         for artifact, entries in artifacts_and_expected_build_params.items():
@@ -168,6 +181,45 @@ class WestCommandsTests(unittest.TestCase):
                 (artifact_dir / "zmk.uf2").exists(),
                 f"{artifact} zmk.uf2 is missing in {artifact_dir}",
             )
+
+        self._check_ram(
+            self.BUILD_DIR / "runtime_macro_board_with_rpc" / "zephyr" / "zmk.elf"
+        )
+
+    def _check_ram(self, elf: Path):
+        nm = shutil.which("arm-zephyr-eabi-nm") or "nm"
+        symbols = subprocess.check_output([nm, "-S", str(elf)], text=True)
+        sizes = {
+            fields[-1]: int(fields[1], 16)
+            for line in symbols.splitlines()
+            if len(fields := line.split()) == 4
+        }
+        total = next(
+            int(row.split()[0], 16)
+            for row in symbols.splitlines()
+            if row.endswith(" _image_ram_size")
+        )
+        # One encoded body plus work items, and one shared List/Get snapshot.
+        limits = {
+            "player": 448,
+            "snapshot": 384,
+            "zmk_rpc_custom_subsystem_response_buffer_cormoran__runtime_macro": 128,
+        }
+        report = [
+            "### Runtime macro RAM on XIAO BLE with Studio",
+            f"Total RAM: {total:,} bytes",
+            "",
+            "| Symbol | Bytes | Budget |",
+            "| --- | ---: | ---: |",
+        ]
+        for name, limit in limits.items():
+            report.append(f"| `{name}` | {sizes.get(name, 'missing')} | {limit} |")
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(summary, "a", encoding="utf-8") as out:
+                print("\n".join(report), file=out)
+        for name, limit in limits.items():
+            self.assertIn(name, sizes)
+            self.assertLessEqual(sizes[name], limit, name)
 
     def _test_strings_in_file(
         self, file_path: Path, expected_strings: list[str | NotFound], hint: str
