@@ -917,6 +917,9 @@ static bool runtime_macro_rpc_handle_request(const zmk_custom_CallRequest *raw_r
                                              pb_callback_t *encode_response) {
     cormoran_runtime_macro_Response *resp =
         ZMK_RPC_CUSTOM_SUBSYSTEM_RESPONSE_BUFFER_ALLOCATE(cormoran__runtime_macro, encode_response);
+    if (!resp) {
+        return false;
+    }
 
     cormoran_runtime_macro_Request req = cormoran_runtime_macro_Request_init_zero;
     pb_istream_t req_stream =
