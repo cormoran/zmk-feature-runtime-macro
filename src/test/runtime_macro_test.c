@@ -705,6 +705,30 @@ static int test_has_unsaved_changes(void) {
     return 0;
 }
 
+static int test_action_limit(void) {
+    /* Count each key in a packed sequence. Empty runs consume no actions. */
+    uint8_t body[5 + CONFIG_ZMK_RUNTIME_MACRO_QUEUE_SIZE + 1] = {
+        ZMK_RUNTIME_MACRO_FORMAT_VERSION,      ZMK_RUNTIME_MACRO_OP_KEY_TAP_SEQUENCE, 0,
+        ZMK_RUNTIME_MACRO_OP_KEY_TAP_SEQUENCE, CONFIG_ZMK_RUNTIME_MACRO_QUEUE_SIZE,
+    };
+    memset(body + 5, 0x04, sizeof(body) - 5);
+    if (zmk_runtime_macro_validate_encoded(body, sizeof(body) - 1) != 0 ||
+        zmk_runtime_macro_validate_encoded(body, sizeof(body) - 2) != -EINVAL) {
+        return -EINVAL;
+    }
+    body[4]++;
+    if (zmk_runtime_macro_validate_encoded(body, sizeof(body)) != -ENOSPC) {
+        return -EINVAL;
+    }
+    body[4]--;
+    body[sizeof(body) - 1] = ZMK_RUNTIME_MACRO_OP_DELAY;
+    if (zmk_runtime_macro_validate_encoded(body, sizeof(body)) != -EINVAL) {
+        return -EINVAL;
+    }
+    LOG_INF("PASS: runtime_macro_action_limit");
+    return 0;
+}
+
 static int runtime_macro_test_init(void) {
     int ret = test_settings_backend_init();
     if (ret < 0) {
@@ -712,6 +736,17 @@ static int runtime_macro_test_init(void) {
         return ret;
     }
 
+#if IS_ENABLED(CONFIG_ZMK_RUNTIME_MACRO_STUDIO_RPC)
+    extern int runtime_macro_test_list_snapshot(void);
+    ret = runtime_macro_test_list_snapshot();
+    if (ret < 0) {
+        return ret;
+    }
+#endif
+    ret = test_action_limit();
+    if (ret < 0) {
+        return ret;
+    }
     ret = seed_playback_macro();
     if (ret < 0) {
         return ret;

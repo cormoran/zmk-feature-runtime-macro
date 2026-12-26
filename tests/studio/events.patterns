@@ -1,1 +1,2 @@
 s/.*custom_subsystem_init:.*Identifier: //p
+s/.*PASS: runtime_macro_list_snapshot/PASS: runtime_macro_list_snapshot/p

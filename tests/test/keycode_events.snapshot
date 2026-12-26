@@ -1,3 +1,4 @@
+PASS: runtime_macro_action_limit
 PASS: runtime_macro_round_trip_large_body size=150 slot=1
 PASS: runtime_macro_max_bytes_boundary_ok size=256
 PASS: runtime_macro_max_bytes_boundary_rejected

@@ -1,3 +1,4 @@
+#include <behaviors/runtime_macro.dtsi>
 
 &board_cdc_acm_uart {
 	status = "disabled";
